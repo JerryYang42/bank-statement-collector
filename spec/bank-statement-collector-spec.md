@@ -338,25 +338,159 @@ Each run logs a summary: `{run_id, mailboxes, matched, downloaded, skipped, erro
 
 ---
 
-## 13. Phased build order
+## 13. Testing strategy
 
-1. **Skeleton + config/secrets** — CLI, config load/validate, secret resolution, S3
-   connectivity check.
-2. **IMAP `MailSource`** — the universal path; validate against the Fastmail-type
-   mailbox end to end (search → fetch → attachment).
-3. **Transform + S3 sink + state** — hashing, filename rendering, conditional upload,
-   JSONL shards, seen-set load. Idempotency provable here with one provider.
-4. **Gmail + M365 sources** — OAuth wiring, provider search quirks.
-5. **Link-bank manual-assist** — detection + `skipped_no_attachment` records.
-6. **PDF decryption** — per-sender passwords.
-7. **Polish** — `--dry-run`, `--force`, run summary, cron packaging.
+Testing is not a phase — it ships with every slice. Two tiers with distinct scopes and
+speeds.
 
-Idempotency and audit are exercised from phase 3, so correctness is verifiable long
-before all providers are in.
+### 13.1 Unit tests — 100% coverage, enforced
+
+- **Framework:** `pytest` + `pytest-cov`. Coverage measured with `coverage.py` in
+  `branch = true` mode.
+- **Gate:** `--cov-fail-under=100` in CI. A slice is not "done" until its modules are at
+  100% line **and** branch coverage.
+- **Scope:** every module in §5 is unit-tested in isolation. All I/O boundaries
+  (IMAP/Gmail/M365 clients, S3, secrets manager, filesystem, clock, UUID, network) are
+  mocked or faked. No real network, no real AWS, no real mailbox in this tier.
+- **Determinism:** inject `now()`, `uuid4()`, and `run_id` via parameters/factories so
+  timestamps and shard names are assertable. No `sleep`, no wall-clock dependence.
+- **Honest 100%:** coverage is a floor, not the goal. Pair it with behavioural assertions
+  and property/edge tables (see below). Use `# pragma: no cover` only for genuinely
+  unreachable guards (e.g. `if TYPE_CHECKING`), and each pragma must carry a one-line
+  justification comment. Track pragma count in review — a rising count is a smell.
+- **Edge/table tests to include explicitly:**
+  - filename rendering: slug sanitisation, `period` fallback to received month, illegal
+    chars, template field substitution, intra-run collision → `error` record.
+  - matching: `from` + `subject_contains` hits/misses, multi-rule precedence, field
+    extractor (literal vs named regex vs fallback).
+  - idempotency: hash-seen skip, `message_id+part_id` pre-check, `--force` bypass,
+    `If-None-Match` 412 → `skipped_exists`.
+  - state: JSONL round-trip, malformed/partial shard tolerance on read, seen-set build
+    from multiple shards.
+  - config: pydantic validation errors, timezone resolution, flag→config merge
+    precedence.
+  - error handling: per-message exception → `error` record + loop continues; fatal setup
+    error → non-zero exit.
+
+### 13.2 Integration tests
+
+Exercise real wiring across module seams using local doubles for external services — no
+live third-party accounts required in CI.
+
+- **S3 / state / sink:** run against a local S3 (`moto` or a MinIO container). Assert
+  conditional `PutObject If-None-Match`, SSE-KMS params passed, JSONL shard written and
+  re-read into a seen-set, KMS/S3-unreachable → fatal exit.
+- **IMAP end-to-end:** run against an in-process/containerised IMAP server (e.g.
+  `aioimaplib` test server or a Dovecot/GreenMail container) seeded with fixture emails
+  (attachment bank, link bank, non-matching noise, password-protected PDF). Assert the
+  full discover → fetch → transform → sink → record path.
+- **Orchestrator slice:** wire a fake `MailSource` + local S3 and assert a full run
+  produces the exact set of audit records and S3 objects for a mixed inbox, then assert a
+  **second run is a no-op** (idempotency) and `--force` overwrites.
+- **CLI smoke:** invoke the `collect` entrypoint as a subprocess against the local
+  doubles; assert exit codes, `--dry-run` writes no objects/state, and the run summary
+  line is emitted.
+- **PDF decryption:** decrypt a fixture password-protected PDF via a `pdf_password_ref`
+  resolved from a fake secrets provider; assert plaintext bytes never touch disk.
+
+Fixtures (sample `.eml` files, encrypted PDFs, config variants) live under `tests/fixtures/`.
+Gmail/M365 OAuth flows are unit-tested with mocked token/HTTP layers; a manually-run,
+credential-gated `@pytest.mark.live` suite (skipped in CI) validates against real
+accounts on demand.
+
+### 13.3 Static gates (run alongside tests)
+
+`ruff` (lint) · `ruff format --check` · `mypy --strict` · `bandit` (security) ·
+`pip-audit` (dependency CVEs). All are blocking in CI.
 
 ---
 
-## 14. Open items / future
+## 14. CI/CD pipeline
+
+GitHub Actions (adjust runner syntax if using another CI). Two workflows: **CI** on every
+push/PR, **release** on tag.
+
+### 14.1 CI workflow (`.github/workflows/ci.yml`)
+
+Triggers: `pull_request` and push to `main`. Matrix over Python `3.12` (add `3.13` when
+adopted).
+
+Jobs (fail-fast, independent where possible):
+
+1. **lint** — `ruff check` + `ruff format --check`.
+2. **type** — `mypy --strict`.
+3. **security** — `bandit -r statement_collector` + `pip-audit`.
+4. **unit** — `pytest -m "not integration and not live" --cov=statement_collector
+   --cov-branch --cov-report=xml --cov-fail-under=100`. Upload coverage artifact.
+5. **integration** — `pytest -m integration`, with service containers (MinIO + IMAP) or
+   `moto`. Runs after unit passes.
+
+All jobs blocking; branch protection requires the full set green before merge. Cache the
+resolved virtualenv (e.g. keyed on the lockfile hash) for speed.
+
+### 14.2 Release workflow (`.github/workflows/release.yml`)
+
+Triggers: push of a `v*` tag (semver).
+
+1. Re-run the full CI matrix (no releasing red code).
+2. **Build** — `python -m build` (sdist + wheel).
+3. **Container** — build the runtime image (the same entrypoint used by cron), tag with
+   the release version and `latest`, push to the registry (GHCR/ECR).
+4. **Provenance** — attach build attestation / SBOM (`syft`) to the release.
+5. **Publish** — GitHub Release with changelog notes; optionally push the wheel to a
+   private index.
+
+Deployment target (cron host / ECS scheduled task / Lambda-on-schedule) pulls the tagged
+image. Secrets are injected at runtime from the secrets manager — never baked into the
+image or the repo.
+
+### 14.3 Repository hygiene
+
+- **Pre-commit** (`.pre-commit-config.yaml`): `ruff`, `ruff-format`, `mypy`, trailing
+  whitespace, end-of-file, `check-yaml`. Mirrors the CI gates so failures surface locally.
+- **Dependency updates:** Dependabot (or Renovate) for `pip` and GitHub Actions.
+- **Lockfile:** pin dependencies (e.g. `uv`/`pip-tools`) so CI, containers, and dev are
+  reproducible; CI keys its cache on the lockfile hash.
+
+---
+
+## 15. Phased build order
+
+Thin, independently-shippable slices. **Every slice ends with its unit tests at 100%
+coverage and its named integration test green** before the next begins — the "Test gate"
+row is the definition of done, not an afterthought.
+
+| # | Slice | Deliverable | Test gate |
+|---|---|---|---|
+| 0 | **Repo bootstrap** | Project scaffold (§5 tree as empty modules), `pyproject.toml`, lint/type/format config, `pre-commit`, CI skeleton (lint+type+empty pytest passing). | CI green on an empty suite; 100% gate active (trivially met). |
+| 1 | **Models + enums** | `models.py` dataclasses/enums, `AuditRecord` schema (§8.2). | Unit: construction, serialisation round-trip, enum invariants. |
+| 2 | **Config load/validate** | `config.py` pydantic models, timezone resolution. | Unit: valid/invalid configs, tz resolution, defaults. |
+| 3 | **CLI + flag→config merge** | `cli.py`, `__main__.py`; parse flags, merge over config; no side effects yet. | Unit: arg parsing, flag precedence. Integration: CLI smoke (`--help`, exit codes). |
+| 4 | **Secrets resolution** | `secrets.py` — resolve `*_ref` from env / secrets manager. | Unit: env + fake-secrets-manager paths, missing-ref error. |
+| 5 | **State store** | `state.py` — JSONL shard read/write, seen-hash set build, malformed-shard tolerance. | Unit: round-trip, multi-shard merge, corrupt-line handling. |
+| 6 | **Filename transform** | `transform.py` filename rendering only (no PDF yet): template fields, slug sanitising, `period` fallback, collision detection. | Unit: table-driven rendering + sanitisation + collision → `error`. |
+| 7 | **Content hashing** | `transform.py` sha256 of raw bytes (pre-decrypt). | Unit: known-vector hashes, stability. |
+| 8 | **S3 sink** | `s3sink.py` — conditional `PutObject If-None-Match`, SSE-KMS. | Unit (mocked boto). Integration: `moto`/MinIO — 412 path, KMS params, unreachable→fatal. |
+| 9 | **Audit emit** | `audit.py` — build + append `AuditRecord` to shard via state store. | Unit: each `status` value; ts/run_id injected. |
+| 10 | **Matching + extraction** | `matching.py` — `SenderRule` match, field extractors (literal/regex/fallback). | Unit: hit/miss matrix, extractor precedence. |
+| 11 | **IMAP source** | `mail/imap.py` (+ `mail/base.py` protocol): date-bounded search, fetch, MIME parts. | Unit (mocked imap lib). Integration: containerised IMAP with seeded fixtures. |
+| 12 | **Attachment acquirer** | `acquire.py` — attachment extractor; link-detect returns skip signal. | Unit: multipart extraction, link detection. |
+| 13 | **Orchestrator (attachment path)** | `orchestrator.py` — per-mailbox→per-message loop wiring 5–12; idempotency + audit provable with IMAP + local S3. | Unit: loop control, skip/error branches. Integration: full run → records+objects; **second run no-op**; `--force` overwrite. |
+| 14 | **Link-bank manual-assist** | `acquire.py`/orchestrator — `delivery: link` → `skipped_no_attachment` record. | Unit + integration: link bank produces actionable skip record, no download. |
+| 15 | **PDF decryption** | `transform.py` decrypt via `pdf_password_ref`; stream, never spill plaintext to disk. | Unit: decrypt success/failure→`error`. Integration: encrypted fixture PDF, no disk artifact. |
+| 16 | **Gmail source** | `mail/gmail.py` — OAuth/app-pw, server-side search quirks. | Unit: mocked token+API. Live (gated): real account. |
+| 17 | **M365 source** | `mail/m365.py` — OAuth, Graph/IMAP search quirks. | Unit: mocked token+API. Live (gated): real account. |
+| 18 | **`--dry-run` + `--force`** | Wire the two idempotency controls end to end (records to stdout, no side effects on dry-run). | Unit + integration: dry-run writes nothing; force overwrites. |
+| 19 | **Run summary + operational logging** | Structured JSON stdout, per-run summary line (§10). | Unit: summary counts; log shape. |
+| 20 | **Release packaging** | Runtime container (cron entrypoint), release workflow (§14.2), SBOM/provenance. | Release workflow dry-run on a pre-release tag. |
+
+Idempotency and audit are exercised from slice 8 and fully provable at slice 13 — long
+before all providers are in. Slices 1–13 are the critical path; 14–20 layer on without
+disturbing the proven core.
+
+---
+
+## 16. Open items / future
 
 - Alerting wrapper on `error` / `skipped_no_attachment` counts.
 - Optional shard compaction if state volume grows.
